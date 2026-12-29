@@ -40,11 +40,28 @@ jobs:
           distribution: temurin
           java-version: 21
       - name: Install Inno Setup
-        run: choco install innosetup -y
+        run: choco install innosetup -y --no-progress
       - name: Build Windows App Image and Setup EXE
         shell: pwsh
         run: ./windows-agent/build-windows.ps1
+      - name: Stage Windows release files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = Join-Path $PWD "release"
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          $distDir = Join-Path $PWD "windows-agent/build/windows-dist"
+          $setup = Get-ChildItem $distDir -Filter "*Setup*x64*.exe" -File | Select-Object -First 1
+          if (-not $setup) { $setup = Get-ChildItem $distDir -Filter "*.exe" -File | Select-Object -First 1 }
+          if (-not $setup) { throw "Windows setup EXE not found in $distDir" }
+          Copy-Item $setup.FullName (Join-Path $releaseDir "GodotAIAgent-Setup-x64.exe") -Force
+          $appImage = Join-Path $distDir "Godot AI Agent"
+          if (Test-Path $appImage) {
+            Compress-Archive -Path (Join-Path $appImage "*") -DestinationPath (Join-Path $releaseDir "GodotAIAgent-Windows-x64-AppImage.zip") -Force
+          }
+          Get-ChildItem $releaseDir | Format-Table Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-x64-installer
-          path: windows-agent/build/windows-dist/**
+          name: windows-x64-release
+          path: release/*
+          if-no-files-found: error
