@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle outer cyan orbital ring inside safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z"
+        android:strokeWidth="2.0"
+        android:strokeColor="#3300E5FF" />
+    <!-- Godot-inspired geometric AI crest silhouette (centered inside 66dp safe zone) -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M48,30 L60,30 L62,36 L68,38.5 L73,34.5 L79,41 L74.5,46 L76.5,52 L76.5,64 C76.5,69.5 66.5,75 54,75 C41.5,75 31.5,69.5 31.5,64 L31.5,52 L33.5,46 L29,41 L35,34.5 L40,38.5 L46,36 Z" />
+    <!-- Dark visor cutout -->
+    <path
+        android:fillColor="#0A1228"
+        android:pathData="M37,48 C37,45.5 39,44 41.5,44 L66.5,44 C69,44 71,45.5 71,48 L71,58 C71,61 68.5,63 65.5,63 L42.5,63 C39.5,63 37,61 37,58 Z" />
+    <!-- Glowing AI eyes -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44.5,50 A3.5,3.5 0 1,1 44.49,50 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M63.5,50 A3.5,3.5 0 1,1 63.49,50 Z" />
+    <!-- Violet AI circuit mouth / core node -->
+    <path
+        android:fillColor="#7C4DFF"
+        android:pathData="M47,67.5 L51,67.5 L51,71.5 L57,71.5 L57,67.5 L61,67.5 L61,73.5 L47,73.5 Z" />
+</vector>

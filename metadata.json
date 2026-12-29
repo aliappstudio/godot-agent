@@ -1,0 +1,6 @@
+{
+  "name": "Godot AI Agent",
+  "description": "An Android AI game-development assistant for creating, editing, validating, and managing Godot Engine projects via voice, chat, and a compact floating mini-assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Godot AI Agent</string>
+    <string name="floating_notification_channel_id">godot_ai_assistant_channel</string>
+    <string name="floating_notification_channel_name">Floating AI Assistant</string>
+    <string name="floating_notification_title">Godot AI Agent</string>
+    <string name="floating_notification_text">Compact floating assistant active. Tap icon to open.</string>
+    <string name="accessibility_service_description">Allows Godot AI Agent (only when explicitly enabled by you) to inspect active app/Godot UI elements, capture on-demand screen context, and execute requested taps or navigation gestures.</string>
+</resources>
