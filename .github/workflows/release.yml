@@ -65,7 +65,7 @@ jobs:
       - name: Run Shared Core & Windows Unit Tests + Build App Image
         shell: pwsh
         run: |
-          .\gradlew.bat :shared-core:test :windows-agent:test :windows-agent:packageWindowsAppImage "-PwindowsAppVersion=${{ steps.win_ver.outputs.version }}" --no-daemon
+          .\gradlew.bat :shared-core:test :windows-agent:test :windows-agent:packageWindowsAppImage "-PwindowsAppVersion=${{ steps.win_ver.outputs.version }}" --no-daemon --no-configuration-cache
 
       - name: Verify App Image Executable
         shell: pwsh

@@ -84,6 +84,7 @@ fun configureJpackageTask(name: String, packageType: String, extraArgs: List<Str
                 ?.trim()
                 ?.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) }
                 ?: "1.0.0"
+            // Execute jpackage process
             val cmd = mutableListOf(
                 "jpackage",
                 "--type", packageType,
@@ -97,7 +98,10 @@ fun configureJpackageTask(name: String, packageType: String, extraArgs: List<Str
                 "--main-class", "com.example.godotaiagent.windows.WindowsMainKt",
                 "--icon", icoFile.absolutePath
             ) + extraArgs
-            val proc = ProcessBuilder(cmd).inheritIO().start()
+            val pb = ProcessBuilder(cmd)
+            pb.environment().remove("GRADLE_OPTS")
+            pb.environment().remove("GRADLE_VERSION")
+            val proc = pb.inheritIO().start()
             val code = proc.waitFor()
             if (code != 0) {
                 throw GradleException("jpackage exited with code $code")
