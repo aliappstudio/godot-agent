@@ -3,7 +3,7 @@ Write-Host "=== Building Godot AI Agent for Windows x64 ===" -ForegroundColor Cy
 
 Push-Location "$PSScriptRoot\.."
 try {
-    .\gradlew.bat :shared-core:test :windows-agent:test :windows-agent:fatJar :windows-agent:packageWindowsAppImage
+    .\gradlew.bat :shared-core:test :windows-agent:test :windows-agent:fatJar :windows-agent:packageWindowsAppImage --no-configuration-cache
     if ($LASTEXITCODE -ne 0) { throw "Gradle build or jpackage app-image failed." }
 
     $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
@@ -17,7 +17,7 @@ try {
         & $iscc "$PSScriptRoot\installer\GodotAIAgentSetup.iss"
     } else {
         Write-Host "Inno Setup not found; building jpackage EXE installer (requires WiX Toolset)..." -ForegroundColor Yellow
-        .\gradlew.bat :windows-agent:packageWindowsExeInstaller
+        .\gradlew.bat :windows-agent:packageWindowsExeInstaller --no-configuration-cache
     }
     Write-Host "Windows artifacts available in windows-agent\build\windows-dist\" -ForegroundColor Cyan
 } finally {
