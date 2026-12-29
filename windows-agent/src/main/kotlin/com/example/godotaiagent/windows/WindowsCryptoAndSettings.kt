@@ -137,7 +137,7 @@ class WindowsSecretProtector(private val configDir: File) {
             proc.destroyForcibly()
             return null
         }
-        return if (proc.exitValue() == 0) out.lineSequence().lastOrNull { it.isNotBlank() }?.trimEnd('\\r', '\\n') else null
+        return if (proc.exitValue() == 0) out.lineSequence().lastOrNull { it.isNotBlank() }?.trimEnd('\r', '\n') else null
     }
 
     private fun loadOrCreateAesKey(): SecretKeySpec {
