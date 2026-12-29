@@ -34,9 +34,11 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -148,6 +150,7 @@ fun HomeDashboardScreen(
     liveBridgeState: LiveGodotEditorState,
     mediaProjectionActive: Boolean,
     capabilities: DeviceCapabilities,
+    onStartLiveVoice: () -> Unit,
     onVoiceMicToggle: () -> Unit,
     onOpenChatWithCommand: (String?) -> Unit,
     onOpenProjectManager: () -> Unit,
@@ -376,17 +379,46 @@ fun HomeDashboardScreen(
                 }
             }
 
-            // Central Voice Assistant Control
+            // Central Voice Assistant Control + Prominent START VOICE Experience
             item {
-                DarkPanelCard {
+                DarkPanelCard(
+                    borderColor = ElectricCyan.copy(alpha = 0.45f)
+                ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        Button(
+                            onClick = onStartLiveVoice,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CyanContainer,
+                                contentColor = ElectricCyan
+                            ),
+                            border = BorderStroke(1.5.dp, ElectricCyan.copy(alpha = 0.85f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .testTag("start_voice_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "START VOICE",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                        }
                         Text(
-                            text = if (voiceState.isListening) "Listening (${settings.voiceLanguageTag})..." else "Speak or Tap Mic to Command",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = if (voiceState.isListening) ElectricCyan else TextPrimary
+                            text = if (voiceState.isListening) "Listening (${settings.voiceLanguageTag})..." else "Speak naturally or tap START VOICE for full-screen voice conversation",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (voiceState.isListening) ElectricCyan else TextSecondary
                         )
                         GlowVoiceButton(
                             isListening = voiceState.isListening,
@@ -394,7 +426,7 @@ fun HomeDashboardScreen(
                             onClick = onVoiceMicToggle,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        val transcriptPreview = voiceState.partialText.ifBlank { voiceState.errorText ?: "Try: \"Add a player with a jump button\"" }
+                        val transcriptPreview = voiceState.partialText.ifBlank { voiceState.errorText ?: "Try: \"Create a player character in my Godot project\"" }
                         Text(
                             text = transcriptPreview,
                             style = MaterialTheme.typography.bodySmall,

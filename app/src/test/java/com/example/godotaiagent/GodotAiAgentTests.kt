@@ -214,4 +214,58 @@ class GodotAiAgentTests {
         assertTrue(result.modifiedFiles.contains("scripts/mobile_controls.gd"))
         assertTrue(result.modifiedFiles.contains("scenes/main.tscn"))
     }
+
+    @Test
+    fun liveVoiceConversationExecutesTasksFollowUpsAndUndo() = runTest {
+        val app = ApplicationProvider.getApplicationContext<GodotAiAgentApp>()
+        val container = app.container
+        val phases = mutableListOf<com.example.godotaiagent.voice.VoiceTaskPhase>()
+        val spokenCues = mutableListOf<String>()
+        val settings = com.example.godotaiagent.settings.AppSettingsState(
+            aiMode = com.example.godotaiagent.settings.AiMode.HYBRID,
+            confirmBeforeExecute = false
+        )
+
+        val turn1 = container.agentEngine.processVoiceConversationTurn(
+            rawTranscript = "Create a player character in my Godot project",
+            initialProject = null,
+            settings = settings,
+            recentTurns = emptyList(),
+            onPhaseUpdate = { p, _ -> phases.add(p) },
+            onSpeakCue = { spokenCues.add(it) }
+        )
+        assertEquals("COMPLETED", turn1.task.status)
+        assertTrue(phases.contains(com.example.godotaiagent.voice.VoiceTaskPhase.INSPECTING))
+        assertTrue(phases.contains(com.example.godotaiagent.voice.VoiceTaskPhase.EDITING))
+        assertTrue(phases.contains(com.example.godotaiagent.voice.VoiceTaskPhase.VERIFYING))
+        assertTrue(phases.contains(com.example.godotaiagent.voice.VoiceTaskPhase.COMPLETED))
+        assertTrue(spokenCues.any { it.contains("inspecting your project", ignoreCase = true) })
+        assertTrue(turn1.spokenReply.contains("review the changes now", ignoreCase = true))
+        assertTrue(turn1.reviewSummary?.modifiedFiles?.contains("scripts/player.gd") == true)
+
+        val project = container.projectRepository.getProjectById(turn1.task.projectId!!)
+        val turn2 = container.agentEngine.processVoiceConversationTurn(
+            rawTranscript = "Make it faster",
+            initialProject = project,
+            settings = settings,
+            recentTurns = listOf("USER" to "Create a player character", "AGENT" to turn1.spokenReply),
+            onPhaseUpdate = { _, _ -> },
+            onSpeakCue = {}
+        )
+        assertEquals("COMPLETED", turn2.task.status)
+        val updatedScript = container.projectRepository.readFile(project!!, "scripts/player.gd").orEmpty()
+        assertFalse(updatedScript.contains("var speed: float = 280.0"))
+
+        val undoTurn = container.agentEngine.processVoiceConversationTurn(
+            rawTranscript = "Undo the last change",
+            initialProject = project,
+            settings = settings,
+            recentTurns = emptyList(),
+            onPhaseUpdate = { _, _ -> },
+            onSpeakCue = {}
+        )
+        assertEquals("COMPLETED", undoTurn.task.status)
+        val revertedScript = container.projectRepository.readFile(project, "scripts/player.gd").orEmpty()
+        assertTrue(revertedScript.contains("280.0"))
+    }
 }

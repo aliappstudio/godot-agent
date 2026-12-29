@@ -118,20 +118,6 @@ class WindowsMainApp {
         val cardLayout = CardLayout()
         val contentArea = JPanel(cardLayout).apply { background = WindowsTheme.BgDeep }
 
-        val homePanel = buildHomePanel { cardLayout.show(contentArea, it) }
-        val agentPanel = buildAgentChatPanel()
-        val projectsPanel = buildProjectsPanel()
-        val floatingScreenPanel = buildFloatingAndScreenPanel()
-        val aiProvidersPanel = buildProvidersAndGgufPanel()
-        val historyPanel = buildHistoryPanel()
-
-        contentArea.add(homePanel, "HOME")
-        contentArea.add(agentPanel, "AGENT")
-        contentArea.add(projectsPanel, "PROJECTS")
-        contentArea.add(floatingScreenPanel, "FLOATING")
-        contentArea.add(aiProvidersPanel, "PROVIDERS")
-        contentArea.add(historyPanel, "HISTORY")
-
         val sidebar = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             background = WindowsTheme.BgSurface
@@ -141,6 +127,46 @@ class WindowsMainApp {
                 EmptyBorder(16, 12, 16, 12)
             )
         }
+
+        lateinit var liveVoicePanel: WindowsLiveVoicePanel
+
+        fun navigateTo(cardName: String) {
+            if (cardName == "LIVE_VOICE") {
+                sidebar.isVisible = false
+                cardLayout.show(contentArea, "LIVE_VOICE")
+                liveVoicePanel.startSession()
+            } else {
+                liveVoicePanel.stopSession()
+                sidebar.isVisible = true
+                cardLayout.show(contentArea, cardName)
+            }
+            contentArea.revalidate()
+            contentArea.repaint()
+        }
+
+        liveVoicePanel = WindowsLiveVoicePanel(
+            parentFrame = { frame },
+            settingsStore = settingsStore,
+            projectRegistry = projectRegistry,
+            agentEngine = agentEngine,
+            voiceManager = voiceManager,
+            onBackToProject = { navigateTo("HOME") }
+        )
+
+        val homePanel = buildHomePanel { navigateTo(it) }
+        val agentPanel = buildAgentChatPanel()
+        val projectsPanel = buildProjectsPanel()
+        val floatingScreenPanel = buildFloatingAndScreenPanel()
+        val aiProvidersPanel = buildProvidersAndGgufPanel()
+        val historyPanel = buildHistoryPanel()
+
+        contentArea.add(homePanel, "HOME")
+        contentArea.add(liveVoicePanel, "LIVE_VOICE")
+        contentArea.add(agentPanel, "AGENT")
+        contentArea.add(projectsPanel, "PROJECTS")
+        contentArea.add(floatingScreenPanel, "FLOATING")
+        contentArea.add(aiProvidersPanel, "PROVIDERS")
+        contentArea.add(historyPanel, "HISTORY")
 
         val brandRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 4)).apply {
             isOpaque = false
@@ -154,6 +180,13 @@ class WindowsMainApp {
         }
         sidebar.add(brandRow)
         sidebar.add(Box.createVerticalStrut(14))
+
+        val startVoiceSidebarBtn = primaryButton("START VOICE") { navigateTo("LIVE_VOICE") }.apply {
+            alignmentX = 0f
+            maximumSize = Dimension(204, 42)
+        }
+        sidebar.add(startVoiceSidebarBtn)
+        sidebar.add(Box.createVerticalStrut(10))
 
         val navItems = listOf(
             "Home" to "HOME",
@@ -171,7 +204,7 @@ class WindowsMainApp {
                 background = WindowsTheme.BgCard
                 foreground = WindowsTheme.TextPrimary
                 font = WindowsTheme.BodyFont
-                addActionListener { cardLayout.show(contentArea, key) }
+                addActionListener { navigateTo(key) }
             }
             sidebar.add(btn)
             sidebar.add(Box.createVerticalStrut(8))
@@ -236,7 +269,8 @@ class WindowsMainApp {
             })
             add(Box.createVerticalStrut(14))
             val quickRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply { isOpaque = false }
-            quickRow.add(primaryButton("Build Complete 2D Platformer") {
+            quickRow.add(primaryButton("START VOICE") { onNavigate("LIVE_VOICE") })
+            quickRow.add(secondaryButton("Build Complete 2D Platformer") {
                 onNavigate("AGENT")
                 scope.launch {
                     agentEngine.processCommand("Create a complete 2D platformer game with player, enemy, coins, HUD, pause menu and mobile controls")

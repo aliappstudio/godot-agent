@@ -153,6 +153,77 @@ object GodotSharedPlanner {
         val wantsPositionShift = (lower.contains("right side") || lower.contains("left side")) &&
             (lower.contains("put it") || lower.contains("move it") || lower.contains("jump"))
 
+        val wantsPlayerTuning = !wantsPlayer && (
+            lower.contains("faster") || lower.contains("slower") || lower.contains("speed") ||
+                lower.contains("jump height") || lower.contains("higher") || lower.contains("lower jump") ||
+                lower.contains("gravity")
+            )
+
+        if (wantsPlayerTuning) {
+            val existingPlayer = backend.readText("scripts/player.gd")
+            if (existingPlayer != null) {
+                var updatedScript = existingPlayer
+                val changes = mutableListOf<String>()
+
+                val speedMatch = Regex("""(?:speed|faster)\s*(?:to|=)?\s*(\d+(?:\.\d+)?)""").find(lower)
+                val jumpMatch = Regex("""(?:jump(?:\s+height|\s+velocity)?)\s*(?:to|=)?\s*(\d+(?:\.\d+)?)""").find(lower)
+
+                val currentSpeed = Regex("""var\s+speed\s*:\s*float\s*=\s*([0-9.]+)""")
+                    .find(updatedScript)?.groupValues?.get(1)?.toDoubleOrNull() ?: 280.0
+                val currentJump = Regex("""var\s+jump_velocity\s*:\s*float\s*=\s*(-?[0-9.]+)""")
+                    .find(updatedScript)?.groupValues?.get(1)?.toDoubleOrNull() ?: -460.0
+
+                when {
+                    speedMatch != null -> {
+                        val v = speedMatch.groupValues[1].toDoubleOrNull() ?: 380.0
+                        updatedScript = replaceFloatExport(updatedScript, "speed", v)
+                        changes.add("speed = $v")
+                    }
+                    lower.contains("faster") || (lower.contains("increase") && lower.contains("speed")) -> {
+                        val next = (currentSpeed + 90.0).coerceAtMost(900.0)
+                        updatedScript = replaceFloatExport(updatedScript, "speed", next)
+                        changes.add("increased speed to $next")
+                    }
+                    lower.contains("slower") || (lower.contains("decrease") && lower.contains("speed")) -> {
+                        val next = (currentSpeed - 70.0).coerceAtLeast(80.0)
+                        updatedScript = replaceFloatExport(updatedScript, "speed", next)
+                        changes.add("decreased speed to $next")
+                    }
+                }
+
+                when {
+                    jumpMatch != null -> {
+                        val raw = jumpMatch.groupValues[1].toDoubleOrNull() ?: 560.0
+                        val v = if (raw > 0) -raw else raw
+                        updatedScript = replaceFloatExport(updatedScript, "jump_velocity", v)
+                        changes.add("jump_velocity = $v")
+                    }
+                    lower.contains("higher") || lower.contains("jump height") || (lower.contains("increase") && lower.contains("jump")) -> {
+                        val next = (currentJump - 80.0).coerceAtLeast(-950.0)
+                        updatedScript = replaceFloatExport(updatedScript, "jump_velocity", next)
+                        changes.add("increased jump height (jump_velocity = $next)")
+                    }
+                    lower.contains("lower jump") || (lower.contains("decrease") && lower.contains("jump")) -> {
+                        val next = (currentJump + 70.0).coerceAtMost(-180.0)
+                        updatedScript = replaceFloatExport(updatedScript, "jump_velocity", next)
+                        changes.add("lowered jump height (jump_velocity = $next)")
+                    }
+                }
+
+                if (changes.isNotEmpty() && updatedScript != existingPlayer) {
+                    files["scripts/player.gd"] = updatedScript
+                    return DeterministicPlan(
+                        planSummary = "Updated scripts/player.gd: ${changes.joinToString(", ")}.",
+                        filesToWrite = files,
+                        liveBridgeActions = listOf("RESCAN_FS" to emptyMap()),
+                        codePreview = updatedScript,
+                        codePreviewPath = "scripts/player.gd",
+                        lastCreatedNodeName = lastCreatedNodeName ?: "Player"
+                    )
+                }
+            }
+        }
+
         if (!wantsPlayer && !wantsEnemy && !wantsCoins && !wantsHud && !wantsPause &&
             !wantsSave && !wantsJoystick && !wantsJump && !wantsAttack &&
             !wantsCamera && !wantsCollision && !wantsCanvas && !wantsPositionShift
@@ -469,21 +540,72 @@ object GodotSharedPlanner {
         )
     }
 
-    fun isCreateProjectIntent(lower: String): Boolean {
+    private fun replaceFloatExport(script: String, varName: String, newValue: Double): String {
+        val regex = Regex("""(var\s+$varName\s*:\s*float\s*=\s*)(-?[0-9.]+)""")
+        return if (regex.containsMatchIn(script)) {
+            regex.replace(script) { "${it.groupValues[1]}$newValue" }
+        } else {
+            script
+        }
+    }
+
+    fun buildSpokenCompletionAnnouncement(
+        planSummary: String,
+        modifiedFiles: List<String>,
+        verificationPassed: Boolean
+    ): String {
+        val fileHighlight = modifiedFiles.take(3).joinToString(", ").ifBlank { "your project files" }
+        val verifyPhrase = if (verificationPassed) {
+            "and verified the files statically. Runtime testing is still pending."
+        } else {
+            "with static warnings to check before running in Godot."
+        }
+        return "$planSummary I updated $fileHighlight $verifyPhrase You can review the changes now."
+    }
+
+    fun isCreateProjectIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
+        if (lower.contains("in my ") || lower.contains("in the ") || lower.contains("in this ")) return false
+        if (lower.contains("player") || lower.contains("enemy") || lower.contains("coin") ||
+            lower.contains("hud") || lower.contains("jump") || lower.contains("script") ||
+            lower.contains("scene") || lower.contains("button")
+        ) return false
         return (lower.contains("create") || lower.contains("new")) && lower.contains("project")
     }
 
-    fun isValidateOrErrorCheckIntent(lower: String): Boolean {
+    fun isUndoIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
+        return lower.contains("undo") || lower.contains("revert") || lower.contains("rollback")
+    }
+
+    fun isExplainChangesIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
+        return (lower.contains("explain") && (lower.contains("chang") || lower.contains("did") || lower.contains("last"))) ||
+            lower.contains("what did you change")
+    }
+
+    fun isValidateOrErrorCheckIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
         return (lower.contains("check") && (lower.contains("error") || lower.contains("project") || lower.contains("missing"))) ||
             lower.contains("find missing") ||
             lower.contains("validate")
     }
 
-    fun isPluginSuggestionIntent(lower: String): Boolean {
+    fun isRunGameIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
+        val hasAction = Regex("""\b(run|play|test|launch)\b""").containsMatchIn(lower)
+        val hasTarget = Regex("""\b(game|scene|godot|project)\b""").containsMatchIn(lower)
+        val isCreateOrEdit = Regex("""\b(create|add|build|make|change|edit|write|update|fix)\b""").containsMatchIn(lower)
+        return hasAction && hasTarget && !isCreateOrEdit
+    }
+
+    fun isPluginSuggestionIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
         return lower.contains("plugin") || lower.contains("assetlib") || lower.contains("addon")
     }
 
-    fun isScreenVisionOrAutomationIntent(lower: String): Boolean {
+    fun isScreenVisionOrAutomationIntent(raw: String): Boolean {
+        val lower = raw.lowercase()
         return lower.contains("screen") ||
             lower.contains("what do you see") ||
             lower.startsWith("tap ") ||

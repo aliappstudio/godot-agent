@@ -1,0 +1,324 @@
+name: Build & Publish Godot AI Agent Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release version tag (e.g. v1.0.0, v1.0.1, v1.1.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_windows:
+    name: Build Windows x64 Setup EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+
+      - name: Resolve Windows version
+        id: win_ver
+        shell: pwsh
+        run: |
+          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.release_tag }}" } else { "${{ github.ref_name }}" }
+          $clean = $rawTag.Trim() -replace '^v', ''
+          $clean = ($clean -split '-')[0]
+          if ($clean -notmatch '^\d+\.\d+\.\d+$') {
+            $clean = "1.0.0"
+          }
+          echo "version=$clean" >> $env:GITHUB_OUTPUT
+          echo "Resolved Windows numeric app-version: $clean (tag: $rawTag)"
+
+      - name: Run Shared Core & Windows Unit Tests + Build App Image
+        shell: pwsh
+        run: |
+          ./gradlew :shared-core:test :windows-agent:test :windows-agent:packageWindowsAppImage "-PwindowsAppVersion=${{ steps.win_ver.outputs.version }}" --no-daemon
+
+      - name: Verify App Image Executable
+        shell: pwsh
+        run: |
+          $appExe = "windows-agent\build\windows-dist\Godot AI Agent\Godot AI Agent.exe"
+          if (-not (Test-Path $appExe)) {
+            throw "Expected Windows app executable missing: $appExe"
+          }
+          $len = (Get-Item $appExe).Length
+          if ($len -le 0) {
+            throw "Windows app executable is empty (0 bytes)."
+          }
+          Write-Host "Verified $appExe ($len bytes)"
+
+      - name: Compile Inno Setup Installer EXE
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source
+          }
+          & $iscc "/DMyAppVersion=${{ steps.win_ver.outputs.version }}" "windows-agent\installer\GodotAIAgentSetup.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler (ISCC.exe) failed with exit code $LASTEXITCODE"
+          }
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          $setupExe = Get-ChildItem -Path "windows-agent\build\windows-dist" -Filter "GodotAIAgent-Setup-x64-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $setupExe) {
+            throw "Inno Setup output EXE not found in windows-agent\build\windows-dist"
+          }
+          $targetExe = "release-assets\Godot-AI-Agent-Windows-Setup.exe"
+          Copy-Item -Path $setupExe.FullName -Destination $targetExe -Force
+          $outLen = (Get-Item $targetExe).Length
+          if ($outLen -le 0) {
+            throw "Generated Windows setup EXE is empty (0 bytes)."
+          }
+          Write-Host "Verified $targetExe ($outLen bytes)"
+
+      - name: Upload Windows Setup EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-exe
+          path: release-assets/Godot-AI-Agent-Windows-Setup.exe
+          if-no-files-found: error
+
+  build_android:
+    name: Build Signed Android Release APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate Android Signing Secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for var_name in KEYSTORE_B64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
+            val="${!var_name}"
+            if [ -z "$val" ]; then
+              echo "::error::Missing required secret for signed Android release build: $var_name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Please configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repository -> Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Decode & Prepare Ephemeral Android Signing Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SRC_KS="$RUNNER_TEMP/release-keystore-src.jks"
+          FINAL_KS="$RUNNER_TEMP/release-keystore.jks"
+          echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > "$SRC_KS"
+          if [ ! -s "$SRC_KS" ]; then
+            echo "::error::Decoded keystore is empty. Check ANDROID_KEYSTORE_BASE64 secret."
+            exit 1
+          fi
+          if [ "$KEY_ALIAS" != "upload" ]; then
+            keytool -importkeystore -noprompt \
+              -srckeystore "$SRC_KS" \
+              -srcalias "$KEY_ALIAS" \
+              -srcstorepass "$KEYSTORE_PASS" \
+              -srckeypass "$KEY_PASS" \
+              -destkeystore "$FINAL_KS" \
+              -destalias "upload" \
+              -deststorepass "$KEYSTORE_PASS" \
+              -destkeypass "$KEY_PASS"
+          else
+            cp "$SRC_KS" "$FINAL_KS"
+          fi
+          rm -f "$SRC_KS"
+          echo "KEYSTORE_PATH=$FINAL_KS" >> "$GITHUB_ENV"
+
+      - name: Test Shared Core & Android + Assemble Signed Release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :shared-core:test :app:testDebugUnitTest :app:assembleRelease --no-daemon
+
+      - name: Verify Signed Android APK & Package Asset
+        run: |
+          set -euo pipefail
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ] || [ ! -s "$APK_SRC" ]; then
+            echo "::error::Signed release APK was not generated in app/build/outputs/apk/release"
+            exit 1
+          fi
+          mkdir -p release-assets
+          APK_OUT="release-assets/Godot-AI-Agent-Android.apk"
+          cp "$APK_SRC" "$APK_OUT"
+
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$APK_OUT"
+
+          AAPT2=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$APK_OUT" | head -n 2)
+            echo "$BADGING"
+            if ! echo "$BADGING" | grep -q "com.aistudio.godotaiagent.xkmqzp"; then
+              echo "::error::Unexpected applicationId in APK badging output"
+              exit 1
+            fi
+          fi
+          ls -lh "$APK_OUT"
+
+      - name: Cleanup Ephemeral Keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/release-keystore-src.jks" "$RUNNER_TEMP/release-keystore.jks"
+
+      - name: Upload Android Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-apk
+          path: release-assets/Godot-AI-Agent-Android.apk
+          if-no-files-found: error
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: [build_windows, build_android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows Setup EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-exe
+          path: release-assets
+
+      - name: Download Android Release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-apk
+          path: release-assets
+
+      - name: Verify Both Release Assets Exist & Are Non-Empty
+        run: |
+          set -euo pipefail
+          for f in release-assets/Godot-AI-Agent-Windows-Setup.exe release-assets/Godot-AI-Agent-Android.apk; do
+            if [ ! -f "$f" ] || [ ! -s "$f" ]; then
+              echo "::error::Required release asset missing or empty: $f"
+              exit 1
+            fi
+          done
+          ls -lh release-assets/
+
+      - name: Resolve Release Tag & Generate Release Notes
+        id: rel_meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          if [[ ! "$TAG" =~ ^v ]]; then
+            TAG="v$TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Godot AI Agent $TAG"
+            echo ""
+            echo "### Included Installers"
+            echo "- **Android (Signed Release APK):** \`Godot-AI-Agent-Android.apk\`"
+            echo "- **Windows x64 (Setup Installer EXE):** \`Godot-AI-Agent-Windows-Setup.exe\`"
+            echo ""
+            echo "### Highlights"
+            echo "- Immersive ChatGPT-style **Live Voice Mode** (START VOICE) with animated AI orb, real-time audio waveform, project indexer, conversational follow-ups, interruption handling, and review/undo controls."
+            echo "- Shared **Godot 4.x Engine Core** across Android and Windows Desktop, with real GDScript/TSCN filesystem generation, live EditorPlugin bridge (\`127.0.0.1:17420\`), and floating assistant."
+          } > release-notes.md
+
+      - name: Create or Update GitHub Release & Upload Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.rel_meta.outputs.tag }}
+          PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — updating assets and release notes safely."
+            gh release upload "$TAG" \
+              release-assets/Godot-AI-Agent-Windows-Setup.exe \
+              release-assets/Godot-AI-Agent-Android.apk \
+              --clobber
+            gh release edit "$TAG" \
+              --title "Godot AI Agent $TAG" \
+              --notes-file release-notes.md
+          else
+            PRERELEASE_FLAG=""
+            if [ "$PRERELEASE" = "true" ]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG" \
+              release-assets/Godot-AI-Agent-Windows-Setup.exe \
+              release-assets/Godot-AI-Agent-Android.apk \
+              --target "${{ github.sha }}" \
+              --title "Godot AI Agent $TAG" \
+              --notes-file release-notes.md \
+              $PRERELEASE_FLAG
+          fi
+
+      - name: Verify Published Release Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.rel_meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          echo "Published assets on $TAG:"
+          echo "$ASSETS"
+          echo "$ASSETS" | grep -Fx "Godot-AI-Agent-Windows-Setup.exe"
+          echo "$ASSETS" | grep -Fx "Godot-AI-Agent-Android.apk"
+          URL=$(gh release view "$TAG" --json url --jq '.url')
+          echo "Release URL: $URL"

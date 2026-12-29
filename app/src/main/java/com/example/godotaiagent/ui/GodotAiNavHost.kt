@@ -58,6 +58,7 @@ import com.example.godotaiagent.ui.screens.AiProviderSettingsScreen
 import com.example.godotaiagent.ui.screens.CreateProjectDialog
 import com.example.godotaiagent.ui.screens.FloatingAssistantSettingsScreen
 import com.example.godotaiagent.ui.screens.HomeDashboardScreen
+import com.example.godotaiagent.ui.screens.LiveVoiceModeScreen
 import com.example.godotaiagent.ui.screens.LocalModelManagerScreen
 import com.example.godotaiagent.ui.screens.ProjectManagerScreen
 import com.example.godotaiagent.ui.screens.SettingsHubScreen
@@ -74,6 +75,7 @@ object Routes {
     const val SPLASH = "splash"
     const val HOME = "home"
     const val CHAT = "chat"
+    const val LIVE_VOICE = "live_voice"
     const val PROJECTS = "projects"
     const val SETTINGS_HUB = "settings_hub"
     const val AI_PROVIDER = "ai_provider_settings"
@@ -112,6 +114,8 @@ fun GodotAiRoot(vm: MainViewModel = viewModel()) {
     val chatMessages by vm.chatMessagesState.collectAsStateWithLifecycle()
     val localModels by vm.localModelsState.collectAsStateWithLifecycle()
     val voiceState by vm.voiceState.collectAsStateWithLifecycle()
+    val liveVoiceState by vm.liveVoiceState.collectAsStateWithLifecycle()
+    val projectIndexState by vm.projectIndexState.collectAsStateWithLifecycle()
     val agentState by vm.agentLiveState.collectAsStateWithLifecycle()
     val liveBridgeState by vm.liveBridgeState.collectAsStateWithLifecycle()
     val mediaProjectionActive by vm.mediaProjectionActive.collectAsStateWithLifecycle()
@@ -136,6 +140,14 @@ fun GodotAiRoot(vm: MainViewModel = viewModel()) {
             pendingMicAction?.invoke()
         }
         pendingMicAction = null
+    }
+
+    val voiceSafFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            vm.importSafProject(uri)
+        }
     }
 
     fun requestMicThen(action: () -> Unit) {
@@ -180,7 +192,7 @@ fun GodotAiRoot(vm: MainViewModel = viewModel()) {
         Scaffold(
             containerColor = DeepNavy,
             snackbarHost = { SnackbarHost(snackbarHostState) },
-            contentWindowInsets = if (showTopLevelNav) {
+            contentWindowInsets = if (showTopLevelNav || currentRoute == Routes.LIVE_VOICE) {
                 WindowInsets(0, 0, 0, 0)
             } else {
                 WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
@@ -283,6 +295,12 @@ fun GodotAiRoot(vm: MainViewModel = viewModel()) {
                                 liveBridgeState = liveBridgeState,
                                 mediaProjectionActive = mediaProjectionActive,
                                 capabilities = capabilities,
+                                onStartLiveVoice = {
+                                    requestMicThen {
+                                        vm.startLiveVoiceSession()
+                                        navController.navigate(Routes.LIVE_VOICE)
+                                    }
+                                },
                                 onVoiceMicToggle = {
                                     if (voiceState.isListening) {
                                         vm.stopVoiceRecognition()
@@ -307,6 +325,37 @@ fun GodotAiRoot(vm: MainViewModel = viewModel()) {
                                 onOpenScreenAgentSettings = { navController.navigate(Routes.FLOATING_SETTINGS) },
                                 onOpenTaskHistory = { navController.navigate(Routes.TASK_HISTORY) },
                                 onOpenSettingsHub = { navController.navigate(Routes.SETTINGS_HUB) }
+                            )
+                        }
+
+                        composable(Routes.LIVE_VOICE) {
+                            LiveVoiceModeScreen(
+                                liveState = liveVoiceState,
+                                activeProject = activeProject,
+                                projectIndex = projectIndexState,
+                                recentProjects = projects,
+                                onToggleMute = { vm.toggleLiveVoiceMute() },
+                                onMicInterruptOrListen = {
+                                    requestMicThen {
+                                        if (liveVoiceState.sessionActive) {
+                                            vm.interruptAndHandleVoiceInput()
+                                        } else {
+                                            vm.startLiveVoiceSession()
+                                        }
+                                    }
+                                },
+                                onStopConversation = { vm.stopLiveVoiceSession() },
+                                onBackToProject = {
+                                    vm.stopLiveVoiceSession()
+                                    navController.popBackStack()
+                                },
+                                onOpenSettings = {
+                                    vm.stopLiveVoiceSession()
+                                    navController.navigate(Routes.VOICE_SETTINGS)
+                                },
+                                onSelectProject = { vm.selectActiveProject(it) },
+                                onImportProjectFolder = { voiceSafFolderLauncher.launch(null) },
+                                onUndoLastChange = { vm.undoLastChangeFromVoice() }
                             )
                         }
 

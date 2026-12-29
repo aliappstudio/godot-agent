@@ -291,6 +291,172 @@ class CloudAiClient {
         }
     }
 
+    suspend fun streamComplete(
+        provider: AiProviderType,
+        apiKey: String,
+        model: String,
+        baseUrl: String,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Float,
+        maxTokens: Int,
+        onDelta: (String) -> Unit
+    ): CloudCompletionResult = withContext(Dispatchers.IO) {
+        val providerLabel = "${provider.displayName} ($model)"
+        if (apiKey.isBlank() && provider != AiProviderType.CUSTOM_OPENAI) {
+            return@withContext CloudCompletionResult(
+                success = false,
+                text = "",
+                providerLabel = providerLabel,
+                errorMessage = "No API key configured for ${provider.displayName}."
+            )
+        }
+        val cleanUrl = baseUrl.trimEnd('/')
+        val resolvedModel = model.ifBlank { provider.defaultModel }
+
+        try {
+            val request = when (provider) {
+                AiProviderType.GEMINI -> {
+                    val payload = JSONObject().apply {
+                        put("system_instruction", JSONObject().apply {
+                            put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                        })
+                        put("contents", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                        }))
+                        put("generationConfig", JSONObject().apply {
+                            put("temperature", temperature.toDouble())
+                            put("maxOutputTokens", maxTokens)
+                        })
+                    }
+                    Request.Builder()
+                        .url("$cleanUrl/v1beta/models/$resolvedModel:streamGenerateContent?alt=sse")
+                        .header("x-goog-api-key", apiKey.trim())
+                        .post(payload.toString().toRequestBody(jsonMedia))
+                        .build()
+                }
+                AiProviderType.OPENAI,
+                AiProviderType.OPENROUTER,
+                AiProviderType.CUSTOM_OPENAI -> {
+                    val messages = JSONArray()
+                        .put(JSONObject().put("role", "system").put("content", systemPrompt))
+                        .put(JSONObject().put("role", "user").put("content", userPrompt))
+                    val payload = JSONObject().apply {
+                        put("model", resolvedModel)
+                        put("messages", messages)
+                        put("temperature", temperature.toDouble())
+                        put("max_tokens", maxTokens)
+                        put("stream", true)
+                    }
+                    val builder = Request.Builder()
+                        .url("$cleanUrl/chat/completions")
+                        .post(payload.toString().toRequestBody(jsonMedia))
+                    if (apiKey.isNotBlank()) {
+                        builder.header("Authorization", "Bearer ${apiKey.trim()}")
+                    }
+                    if (provider == AiProviderType.OPENROUTER) {
+                        builder.header("X-Title", "Godot AI Agent")
+                    }
+                    builder.build()
+                }
+                AiProviderType.ANTHROPIC -> {
+                    val payload = JSONObject().apply {
+                        put("model", resolvedModel)
+                        put("max_tokens", maxTokens)
+                        put("temperature", temperature.toDouble())
+                        put("system", systemPrompt)
+                        put("stream", true)
+                        put("messages", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", userPrompt)
+                        }))
+                    }
+                    Request.Builder()
+                        .url("$cleanUrl/v1/messages")
+                        .header("x-api-key", apiKey.trim())
+                        .header("anthropic-version", "2023-06-01")
+                        .post(payload.toString().toRequestBody(jsonMedia))
+                        .build()
+                }
+            }
+
+            val fullText = StringBuilder()
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val rawErr = resp.body?.string().orEmpty()
+                    val detail = extractErrorMessage(rawErr).ifBlank { resp.message }
+                    return@withContext CloudCompletionResult(
+                        success = false,
+                        text = "",
+                        providerLabel = providerLabel,
+                        errorMessage = "HTTP ${resp.code}: ${SecretUtils.scrubSecrets(detail, listOf(apiKey))}"
+                    )
+                }
+                val source = resp.body?.source() ?: return@withContext CloudCompletionResult(
+                    success = false,
+                    text = "",
+                    providerLabel = providerLabel,
+                    errorMessage = "Empty stream body."
+                )
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val data = line.removePrefix("data:").trim()
+                    if (data.isEmpty() || data == "[DONE]") continue
+                    val delta = extractStreamDelta(provider, data)
+                    if (delta.isNotEmpty()) {
+                        fullText.append(delta)
+                        onDelta(delta)
+                    }
+                }
+            }
+            val finalStr = fullText.toString().trim()
+            if (finalStr.isBlank()) {
+                CloudCompletionResult(false, "", providerLabel, "Stream completed with empty response.")
+            } else {
+                CloudCompletionResult(true, finalStr, providerLabel)
+            }
+        } catch (e: Exception) {
+            CloudCompletionResult(
+                success = false,
+                text = "",
+                providerLabel = providerLabel,
+                errorMessage = SecretUtils.scrubSecrets(e.localizedMessage ?: "Streaming failed", listOf(apiKey))
+            )
+        }
+    }
+
+    private fun extractStreamDelta(provider: AiProviderType, jsonChunk: String): String {
+        return runCatching {
+            val json = JSONObject(jsonChunk)
+            when (provider) {
+                AiProviderType.GEMINI -> {
+                    val candidates = json.optJSONArray("candidates") ?: return ""
+                    if (candidates.length() == 0) return ""
+                    val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts") ?: return ""
+                    buildString {
+                        for (i in 0 until parts.length()) {
+                            append(parts.getJSONObject(i).optString("text"))
+                        }
+                    }
+                }
+                AiProviderType.OPENAI,
+                AiProviderType.OPENROUTER,
+                AiProviderType.CUSTOM_OPENAI -> {
+                    val choices = json.optJSONArray("choices") ?: return ""
+                    if (choices.length() == 0) return ""
+                    choices.getJSONObject(0).optJSONObject("delta")?.optString("content").orEmpty()
+                }
+                AiProviderType.ANTHROPIC -> {
+                    if (json.optString("type") == "content_block_delta") {
+                        json.optJSONObject("delta")?.optString("text").orEmpty()
+                    } else ""
+                }
+            }
+        }.getOrDefault("")
+    }
+
     private fun extractCompletionText(provider: AiProviderType, body: String): String {
         return runCatching {
             val json = JSONObject(body)

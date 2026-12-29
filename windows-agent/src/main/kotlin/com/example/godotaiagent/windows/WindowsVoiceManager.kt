@@ -20,6 +20,7 @@ import kotlin.math.sqrt
 
 data class VoiceStatusState(
     val listening: Boolean = false,
+    val isSpeaking: Boolean = false,
     val waveformLevel: Float = 0f,
     val statusText: String = "Voice idle"
 )
@@ -32,6 +33,10 @@ class WindowsVoiceManager {
     val state: StateFlow<VoiceStatusState> = _state.asStateFlow()
 
     private var meterJob: Job? = null
+    @Volatile
+    private var activeSpeakProcess: Process? = null
+    @Volatile
+    private var activeRecProcess: Process? = null
 
     fun hasMicrophoneHardware(): Boolean {
         return runCatching {
@@ -88,10 +93,10 @@ class WindowsVoiceManager {
     suspend fun recognizeOnce(timeoutSeconds: Int = 8): Result<String> = withContext(Dispatchers.IO) {
         if (!isWindows) {
             return@withContext Result.failure(
-                UnsupportedOperationException("Windows SAPI Speech Recognition is only available on Windows x64 hosts. Use typed commands on Linux.")
+                UnsupportedOperationException("Windows SAPI Speech Recognition is only available on Windows x64 hosts.")
             )
         }
-        _state.value = VoiceStatusState(listening = true, waveformLevel = 0.1f, statusText = "Listening via Windows SAPI...")
+        _state.value = _state.value.copy(listening = true, waveformLevel = 0.1f, statusText = "Listening via Windows SAPI...")
         startMicMeter()
         try {
             val script = """
@@ -111,6 +116,7 @@ class WindowsVoiceManager {
                 "-ExecutionPolicy", "Bypass",
                 "-EncodedCommand", encoded
             ).redirectErrorStream(true).start()
+            activeRecProcess = proc
 
             val output = proc.inputStream.bufferedReader().readText().trim()
             val finished = proc.waitFor((timeoutSeconds + 4).toLong(), TimeUnit.SECONDS)
@@ -119,37 +125,73 @@ class WindowsVoiceManager {
                 return@withContext Result.failure(IllegalStateException("Speech recognition timed out."))
             }
             if (proc.exitValue() != 0 || output.isBlank()) {
-                return@withContext Result.failure(IllegalStateException(output.ifBlank { "No speech recognized. Speak clearly or type command." }))
+                return@withContext Result.failure(IllegalStateException(output.ifBlank { "No speech recognized." }))
             }
             Result.success(output)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
+            activeRecProcess = null
             stopMicMeter()
-            _state.value = VoiceStatusState(listening = false, waveformLevel = 0f, statusText = "Voice idle")
+            _state.value = _state.value.copy(listening = false, waveformLevel = 0f, statusText = "Voice idle")
         }
     }
 
-    fun speakAsync(text: String) {
-        if (!isWindows || text.isBlank()) return
-        scope.launch {
-            val clean = text.take(260).replace("'", " ")
-            val script = """
-                Add-Type -AssemblyName System.Speech
-                ${'$'}s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-                ${'$'}s.Speak('$clean')
-                ${'$'}s.Dispose()
-            """.trimIndent()
-            val encoded = Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
-            runCatching {
-                ProcessBuilder(
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy", "Bypass",
-                    "-EncodedCommand", encoded
-                ).start()
-            }
+    fun cancelRecognition() {
+        runCatching { activeRecProcess?.destroyForcibly() }
+        activeRecProcess = null
+        stopMicMeter()
+        _state.value = _state.value.copy(listening = false, waveformLevel = 0f, statusText = "Cancelled listening")
+    }
+
+    fun speakAsync(text: String, onDone: (() -> Unit)? = null) {
+        if (text.isBlank()) {
+            onDone?.invoke()
+            return
         }
+        if (!isWindows) {
+            onDone?.invoke()
+            return
+        }
+        stopSpeaking()
+        scope.launch {
+            speakSuspended(text)
+            onDone?.invoke()
+        }
+    }
+
+    suspend fun speakSuspended(text: String) = withContext(Dispatchers.IO) {
+        if (!isWindows || text.isBlank()) return@withContext
+        stopSpeaking()
+        val clean = text.take(420).replace("'", " ").replace("\r", " ").replace("\n", " ")
+        val script = """
+            Add-Type -AssemblyName System.Speech
+            ${'$'}s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            ${'$'}s.Speak('$clean')
+            ${'$'}s.Dispose()
+        """.trimIndent()
+        val encoded = Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
+        _state.value = _state.value.copy(isSpeaking = true, statusText = "Speaking...")
+        try {
+            val proc = ProcessBuilder(
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", encoded
+            ).start()
+            activeSpeakProcess = proc
+            proc.waitFor(25, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+        } finally {
+            activeSpeakProcess = null
+            _state.value = _state.value.copy(isSpeaking = false, statusText = "Voice idle")
+        }
+    }
+
+    fun stopSpeaking() {
+        runCatching { activeSpeakProcess?.destroyForcibly() }
+        activeSpeakProcess = null
+        _state.value = _state.value.copy(isSpeaking = false)
     }
 }

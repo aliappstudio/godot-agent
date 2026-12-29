@@ -1,7 +1,9 @@
 ; Inno Setup Script for Godot AI Agent (Windows x64)
 ; Requires running: gradlew :windows-agent:packageWindowsAppImage first on Windows x64
 #define MyAppName "Godot AI Agent"
+#ifndef MyAppVersion
 #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "Godot AI Agent"
 #define MyAppExeName "Godot AI Agent.exe"
 

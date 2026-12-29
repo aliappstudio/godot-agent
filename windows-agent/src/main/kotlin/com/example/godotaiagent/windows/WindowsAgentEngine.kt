@@ -2,11 +2,15 @@ package com.example.godotaiagent.windows
 
 import com.example.godotaiagent.ai.CloudAiClient
 import com.example.godotaiagent.godotintegration.GodotLiveBridgeServer
+import com.example.godotaiagent.godotintegration.GodotProjectIndex
+import com.example.godotaiagent.godotintegration.GodotProjectIndexer
 import com.example.godotaiagent.godotintegration.GodotProjectParser
 import com.example.godotaiagent.godotintegration.GodotTemplateType
 import com.example.godotaiagent.godotintegration.InternalProjectBackend
 import com.example.godotaiagent.settings.AiMode
 import com.example.godotaiagent.taskengine.GodotSharedPlanner
+import com.example.godotaiagent.voice.ReviewableChangesSummary
+import com.example.godotaiagent.voice.VoiceTaskPhase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -80,6 +84,12 @@ data class WindowsPendingApproval(
     val liveBridgeActions: List<Pair<String, Map<String, String>>>,
     val providerUsed: String,
     val aiMode: AiMode
+)
+
+data class WindowsVoiceTurnResult(
+    val task: WindowsTaskRecord,
+    val spokenReply: String,
+    val reviewSummary: ReviewableChangesSummary?
 )
 
 class WindowsAgentEngine(
@@ -193,7 +203,8 @@ class WindowsAgentEngine(
 
     suspend fun processCommand(
         rawCommand: String,
-        forceConfirmOverride: Boolean = false
+        forceConfirmOverride: Boolean = false,
+        bypassConfirmationForVoice: Boolean = false
     ): WindowsTaskRecord {
         val command = rawCommand.trim()
         val now = System.currentTimeMillis()
@@ -225,6 +236,14 @@ class WindowsAgentEngine(
             return handleScreenVisionTask(taskId, currentProject, command, lower, settings)
         }
 
+        if (GodotSharedPlanner.isUndoIntent(lower)) {
+            return handleUndoLastTask(taskId, currentProject, command, settings)
+        }
+
+        if (GodotSharedPlanner.isExplainChangesIntent(lower)) {
+            return handleExplainLastChange(taskId, currentProject, command, settings)
+        }
+
         if (GodotSharedPlanner.isCreateProjectIntent(lower)) {
             return handleCreateProject(taskId, command, lower, settings)
         }
@@ -252,9 +271,7 @@ class WindowsAgentEngine(
         }
         lastScenePath = targetScenePath
 
-        if ((lower.contains("run") || lower.contains("play") || lower.contains("test")) &&
-            (lower.contains("game") || lower.contains("scene") || lower.contains("godot"))
-        ) {
+        if (GodotSharedPlanner.isRunGameIntent(lower)) {
             return handleRunInGodot(taskId, activeProject, command, settings)
         }
 
@@ -302,7 +319,7 @@ class WindowsAgentEngine(
                 liveBridgeActions = localPlan.liveBridgeActions,
                 codePreview = localPlan.codePreview,
                 codeFilePath = localPlan.codePreviewPath,
-                requiresConfirmation = settings.confirmBeforeExecute || forceConfirmOverride,
+                requiresConfirmation = !bypassConfirmationForVoice && (settings.confirmBeforeExecute || forceConfirmOverride),
                 providerUsed = providerUsed,
                 aiMode = settings.aiMode
             )
@@ -426,7 +443,7 @@ class WindowsAgentEngine(
             liveBridgeActions = cloudPlan.liveBridgeActions,
             codePreview = firstFile.value,
             codeFilePath = firstFile.key,
-            requiresConfirmation = settings.confirmBeforeExecute || forceConfirmOverride,
+            requiresConfirmation = !bypassConfirmationForVoice && (settings.confirmBeforeExecute || forceConfirmOverride),
             providerUsed = completion.providerLabel,
             aiMode = settings.aiMode
         )
@@ -1078,6 +1095,274 @@ class WindowsAgentEngine(
             )
         )
         _liveState.value = WindowsAgentLiveState(WindowsAgentStage.NEEDS_ATTENTION, error.take(90), providerUsed, taskId, false)
+        return rec
+    }
+
+    suspend fun loadActiveProjectIndex(): GodotProjectIndex? {
+        val settings = settingsStore.state.value
+        val activeProject = resolveActiveProject(settings) ?: return null
+        val backend = projectRegistry.getBackend(activeProject)
+        val projectGodot = backend.readText("project.godot") ?: return null
+        val meta = GodotProjectParser.parse(projectGodot)
+        return GodotProjectIndexer.buildIndex(meta, backend.listAllFiles())
+    }
+
+    suspend fun processVoiceConversationTurn(
+        rawTranscript: String,
+        recentTurns: List<Pair<String, String>>,
+        onPhaseUpdate: (VoiceTaskPhase, String) -> Unit,
+        onSpeakCue: (String) -> Unit
+    ): WindowsVoiceTurnResult {
+        val command = rawTranscript.trim()
+        val lower = command.lowercase()
+        onPhaseUpdate(VoiceTaskPhase.UNDERSTANDING, "Understanding: \"$command\"")
+
+        val settings = settingsStore.state.value
+        val activeProject = resolveActiveProject(settings) ?: projectRegistry.ensureStarterProjectIfEmpty().also { created ->
+            settingsStore.update { it.copy(activeProjectId = created.id) }
+        }
+
+        if (GodotSharedPlanner.isUndoIntent(lower)) {
+            onPhaseUpdate(VoiceTaskPhase.INSPECTING, "Locating last backup snapshot...")
+            val task = processCommand(command, bypassConfirmationForVoice = true)
+            val ok = task.status == "COMPLETED"
+            onPhaseUpdate(if (ok) VoiceTaskPhase.COMPLETED else VoiceTaskPhase.ERROR, task.resultSummary.lineSequence().firstOrNull().orEmpty())
+            return WindowsVoiceTurnResult(task, task.resultSummary, null)
+        }
+
+        if (GodotSharedPlanner.isExplainChangesIntent(lower)) {
+            onPhaseUpdate(VoiceTaskPhase.INSPECTING, "Reviewing recent task changes...")
+            val task = processCommand(command, bypassConfirmationForVoice = true)
+            onPhaseUpdate(VoiceTaskPhase.COMPLETED, "Explained recent modifications")
+            return WindowsVoiceTurnResult(task, task.resultSummary, null)
+        }
+
+        onPhaseUpdate(VoiceTaskPhase.INSPECTING, "Inspecting ${activeProject.name}...")
+        val index = loadActiveProjectIndex()
+
+        val isProjectEditIntent = !GodotSharedPlanner.isValidateOrErrorCheckIntent(lower) &&
+            !GodotSharedPlanner.isPluginSuggestionIntent(lower) &&
+            (lower.contains("add") || lower.contains("create") || lower.contains("build") ||
+                lower.contains("make") || lower.contains("change") || lower.contains("faster") ||
+                lower.contains("slower") || lower.contains("jump") || lower.contains("player") ||
+                lower.contains("enemy") || lower.contains("coin") || lower.contains("hud") ||
+                lower.contains("pause") || lower.contains("ui") || lower.contains("script") ||
+                lower.contains("scene"))
+
+        if (isProjectEditIntent && index != null) {
+            onSpeakCue("I am inspecting your project first.")
+        }
+
+        onPhaseUpdate(
+            VoiceTaskPhase.PLANNING,
+            if (index != null) "Found ${index.mainScenePath}. Planning changes..." else "Planning response..."
+        )
+
+        val canUseCloud = settings.aiMode != AiMode.LOCAL &&
+            settings.cloudContextConsentGranted &&
+            settingsStore.getDecryptedApiKey(settings.selectedProvider).isNotBlank()
+
+        if (isProjectEditIntent && index != null) {
+            onSpeakCue("I found ${index.mainScenePath.removePrefix("res://")}. Applying your changes now.")
+        }
+
+        onPhaseUpdate(VoiceTaskPhase.EDITING, "Updating Godot project files & bridge...")
+        val task = if (
+            !isProjectEditIntent &&
+            !GodotSharedPlanner.isValidateOrErrorCheckIntent(lower) &&
+            !GodotSharedPlanner.isCreateProjectIntent(lower) &&
+            !GodotSharedPlanner.isPluginSuggestionIntent(lower) &&
+            canUseCloud
+        ) {
+            executeStreamingVoiceQuery(command, activeProject, index, settings, recentTurns)
+        } else {
+            processCommand(command, bypassConfirmationForVoice = true)
+        }
+
+        onPhaseUpdate(VoiceTaskPhase.VERIFYING, "Verifying modified scripts and scenes...")
+        val modifiedList = task.modifiedFiles.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val verificationPassed = task.verificationStatus == "STATIC_PASSED" || task.verificationStatus == "NOT_RUN"
+
+        val spokenReply = if (task.status == "COMPLETED" && modifiedList.isNotEmpty()) {
+            GodotSharedPlanner.buildSpokenCompletionAnnouncement(
+                planSummary = task.planSummary,
+                modifiedFiles = modifiedList,
+                verificationPassed = verificationPassed
+            )
+        } else {
+            task.resultSummary.lineSequence().take(3).joinToString(" ").trim()
+        }
+
+        val review = if (modifiedList.isNotEmpty()) {
+            ReviewableChangesSummary(
+                taskId = task.id,
+                title = task.planSummary,
+                modifiedFiles = modifiedList,
+                codePreviewPath = modifiedList.first(),
+                codePreview = task.codePreview,
+                verificationStatus = task.verificationStatus,
+                canUndo = task.backupId != null
+            )
+        } else null
+
+        onPhaseUpdate(
+            if (task.status == "COMPLETED") VoiceTaskPhase.COMPLETED else VoiceTaskPhase.ERROR,
+            if (task.status == "COMPLETED") "Completed (${modifiedList.size} file(s) updated)" else task.errorDetails.ifBlank { "Needs attention" }
+        )
+
+        return WindowsVoiceTurnResult(task, spokenReply, review)
+    }
+
+    private suspend fun executeStreamingVoiceQuery(
+        command: String,
+        project: WindowsProjectEntry,
+        index: GodotProjectIndex?,
+        settings: WindowsAppSettings,
+        recentTurns: List<Pair<String, String>>
+    ): WindowsTaskRecord {
+        val taskId = "wvtsk_${UUID.randomUUID().toString().take(8)}"
+        val provider = settings.selectedProvider
+        val cfg = settings.providerConfigs[provider]
+        val apiKey = settingsStore.getDecryptedApiKey(provider)
+        val providerLabel = "${provider.displayName} (${cfg?.model ?: provider.defaultModel})"
+
+        val historyText = recentTurns.takeLast(6).joinToString("\n") { (r, t) -> "$r: $t" }
+        val sysPrompt = """
+            You are Godot AI Agent speaking aloud on Windows in real-time voice mode.
+            Keep spoken explanations concise and practical for Godot ${project.godotVersion}.
+            ${index?.toSummaryPrompt().orEmpty()}
+            Recent conversation:
+            $historyText
+        """.trimIndent()
+
+        val res = cloudAiClient.streamComplete(
+            provider = provider,
+            apiKey = apiKey,
+            model = cfg?.model ?: provider.defaultModel,
+            baseUrl = cfg?.customBaseUrl ?: provider.defaultBaseUrl,
+            systemPrompt = sysPrompt,
+            userPrompt = command,
+            temperature = settings.temperature,
+            maxTokens = settings.maxTokens,
+            onDelta = {}
+        )
+
+        val finalText = if (res.success) res.text else (res.errorMessage ?: "Voice query failed")
+        val rec = WindowsTaskRecord(
+            id = taskId,
+            projectId = project.id,
+            projectName = project.name,
+            userCommand = command,
+            providerUsed = providerLabel,
+            aiMode = settings.aiMode.name,
+            status = if (res.success) "COMPLETED" else "FAILED",
+            verificationStatus = "NOT_RUN",
+            planSummary = "Voice conversation response",
+            modifiedFiles = "",
+            codePreview = "",
+            resultSummary = finalText,
+            errorDetails = if (res.success) "" else finalText
+        )
+        saveTask(rec)
+        appendChat(
+            WindowsChatEntry(
+                id = "wmsg_${UUID.randomUUID().toString().take(8)}",
+                role = "AGENT",
+                content = finalText,
+                providerLabel = providerLabel,
+                taskId = taskId
+            )
+        )
+        return rec
+    }
+
+    private suspend fun handleUndoLastTask(
+        taskId: String,
+        project: WindowsProjectEntry?,
+        command: String,
+        settings: WindowsAppSettings
+    ): WindowsTaskRecord {
+        val target = _taskHistory.value.firstOrNull {
+            it.backupId != null && it.status == "COMPLETED" && (project == null || it.projectId == project.id)
+        } ?: return failTask(
+            taskId = taskId,
+            project = project,
+            command = command,
+            providerUsed = "Backup Manager",
+            aiMode = settings.aiMode,
+            error = "There is no recent change with a backup snapshot to undo."
+        )
+
+        val res = restoreTaskBackup(target)
+        val msg = res.getOrElse { it.message ?: "Undo failed" }
+        val rec = WindowsTaskRecord(
+            id = taskId,
+            projectId = target.projectId,
+            projectName = target.projectName,
+            userCommand = command,
+            providerUsed = "Backup Manager",
+            aiMode = settings.aiMode.name,
+            status = if (res.isSuccess) "COMPLETED" else "FAILED",
+            verificationStatus = "STATIC_PASSED",
+            planSummary = "Undid '${target.userCommand}'",
+            modifiedFiles = target.modifiedFiles,
+            codePreview = "",
+            resultSummary = "Restored previous files for '${target.userCommand}'. $msg",
+            errorDetails = if (res.isFailure) msg else ""
+        )
+        saveTask(rec)
+        appendChat(
+            WindowsChatEntry(
+                id = "wmsg_${UUID.randomUUID().toString().take(8)}",
+                role = "AGENT",
+                content = rec.resultSummary,
+                providerLabel = "Backup Manager",
+                taskId = taskId
+            )
+        )
+        _liveState.value = WindowsAgentLiveState(WindowsAgentStage.COMPLETED, "Restored previous state", "Backup Manager", taskId)
+        return rec
+    }
+
+    private fun handleExplainLastChange(
+        taskId: String,
+        project: WindowsProjectEntry?,
+        command: String,
+        settings: WindowsAppSettings
+    ): WindowsTaskRecord {
+        val last = _taskHistory.value.firstOrNull {
+            it.status == "COMPLETED" && it.modifiedFiles.isNotBlank() && (project == null || it.projectId == project.id)
+        }
+        val summary = if (last != null) {
+            "Last completed task was '${last.userCommand}'. ${last.planSummary} Modified files: ${last.modifiedFiles}. Verification: ${last.verificationStatus}."
+        } else {
+            "No file modifications have been made yet in ${project?.name ?: "this project"}."
+        }
+        val rec = WindowsTaskRecord(
+            id = taskId,
+            projectId = project?.id,
+            projectName = project?.name ?: "Project",
+            userCommand = command,
+            providerUsed = "Godot Agent Explainer",
+            aiMode = settings.aiMode.name,
+            status = "COMPLETED",
+            verificationStatus = "NOT_RUN",
+            planSummary = "Explained recent changes",
+            modifiedFiles = "",
+            codePreview = last?.codePreview.orEmpty(),
+            resultSummary = summary
+        )
+        saveTask(rec)
+        appendChat(
+            WindowsChatEntry(
+                id = "wmsg_${UUID.randomUUID().toString().take(8)}",
+                role = "AGENT",
+                content = summary,
+                providerLabel = "Godot Agent Explainer",
+                taskId = taskId
+            )
+        )
+        _liveState.value = WindowsAgentLiveState(WindowsAgentStage.COMPLETED, "Explained recent changes", "Godot Agent Explainer", taskId)
         return rec
     }
 

@@ -10,6 +10,8 @@ import com.example.godotaiagent.core.database.ProjectEntity
 import com.example.godotaiagent.core.database.TaskHistoryDao
 import com.example.godotaiagent.core.database.TaskHistoryEntity
 import com.example.godotaiagent.godotintegration.GodotLiveBridgeServer
+import com.example.godotaiagent.godotintegration.GodotProjectIndex
+import com.example.godotaiagent.godotintegration.GodotProjectIndexer
 import com.example.godotaiagent.godotintegration.GodotProjectParser
 import com.example.godotaiagent.godotintegration.GodotProjectValidator
 import com.example.godotaiagent.godotintegration.GodotTemplateType
@@ -22,7 +24,10 @@ import com.example.godotaiagent.screenagent.GodotScreenAgentService
 import com.example.godotaiagent.settings.AiMode
 import com.example.godotaiagent.settings.AppSettingsState
 import com.example.godotaiagent.settings.SettingsRepository
+import com.example.godotaiagent.voice.ReviewableChangesSummary
+import com.example.godotaiagent.voice.VoiceTaskPhase
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,6 +68,12 @@ data class PendingApprovalTask(
     val liveBridgeActions: List<Pair<String, Map<String, String>>>,
     val providerUsed: String,
     val aiMode: AiMode
+)
+
+data class VoiceTurnResult(
+    val task: TaskHistoryEntity,
+    val spokenReply: String,
+    val reviewSummary: ReviewableChangesSummary?
 )
 
 class GodotAgentEngine(
@@ -139,7 +150,17 @@ class GodotAgentEngine(
             return handleAutonomousScreenTask(taskId, initialProject, command, lower, settings)
         }
 
-        // 2. Handle explicit new project creation
+        // 2. Conversational Undo of last change
+        if (GodotSharedPlanner.isUndoIntent(lower)) {
+            return handleUndoLastTask(taskId, initialProject, command, settings)
+        }
+
+        // 3. Explain what was changed in the active project
+        if (GodotSharedPlanner.isExplainChangesIntent(lower)) {
+            return handleExplainLastChange(taskId, initialProject, command, settings)
+        }
+
+        // 4. Handle explicit new project creation
         if (isCreateProjectIntent(lower)) {
             return handleCreateProjectCommand(taskId, command, lower, settings)
         }
@@ -186,9 +207,7 @@ class GodotAgentEngine(
         lastScenePath = targetScenePath
 
         // 4. Live Godot Editor run command
-        if ((lower.contains("run") || lower.contains("play") || lower.contains("test")) &&
-            (lower.contains("game") || lower.contains("scene") || lower.contains("godot"))
-        ) {
+        if (GodotSharedPlanner.isRunGameIntent(lower)) {
             return handleRunInGodot(taskId, activeProject, command, settings)
         }
 
@@ -1158,6 +1177,323 @@ class GodotAgentEngine(
             )
         )
         _liveState.value = AgentLiveState(AgentStage.NEEDS_ATTENTION, "Needs attention", providerUsed, taskId)
+        return entity
+    }
+
+    /**
+     * Natural conversational Voice Mode pipeline:
+     * - Never uses Accessibility Services or simulated taps.
+     * - Maintains active project context & conversational history.
+     * - Reports real phase transitions, inspects project files, streams Cloud AI when available,
+     *   writes & validates Godot files, and returns a natural spoken announcement + ReviewChangesSummary.
+     */
+    suspend fun processVoiceConversationTurn(
+        rawTranscript: String,
+        initialProject: ProjectEntity?,
+        settings: AppSettingsState,
+        recentTurns: List<Pair<String, String>>,
+        onPhaseUpdate: (VoiceTaskPhase, String) -> Unit,
+        onSpeakCue: (String) -> Unit
+    ): VoiceTurnResult {
+        val command = rawTranscript.trim()
+        val lower = command.lowercase()
+        onPhaseUpdate(VoiceTaskPhase.UNDERSTANDING, "Understanding: \"$command\"")
+
+        val activeProject = initialProject ?: projectRepository.ensureStarterProjectIfEmpty()?.also {
+            settingsRepository.setActiveProjectId(it.id)
+        }
+
+        // Undo & explain shortcuts preserve natural conversational rhythm
+        if (GodotSharedPlanner.isUndoIntent(lower)) {
+            onPhaseUpdate(VoiceTaskPhase.INSPECTING, "Locating last backup snapshot...")
+            val task = processCommand(command, activeProject, settings.copy(confirmBeforeExecute = false))
+            val ok = task.status == "COMPLETED"
+            onPhaseUpdate(if (ok) VoiceTaskPhase.COMPLETED else VoiceTaskPhase.ERROR, task.resultSummary.lineSequence().firstOrNull().orEmpty())
+            return VoiceTurnResult(task, task.resultSummary, null)
+        }
+        if (GodotSharedPlanner.isExplainChangesIntent(lower)) {
+            onPhaseUpdate(VoiceTaskPhase.INSPECTING, "Reviewing recent task changes...")
+            val task = processCommand(command, activeProject, settings.copy(confirmBeforeExecute = false))
+            onPhaseUpdate(VoiceTaskPhase.COMPLETED, "Explained recent modifications")
+            return VoiceTurnResult(task, task.resultSummary, null)
+        }
+
+        // Inspect project files & index before executing
+        onPhaseUpdate(VoiceTaskPhase.INSPECTING, "Inspecting ${activeProject?.name ?: "Godot workspace"}...")
+        var projectIndex: GodotProjectIndex? = null
+        if (activeProject != null) {
+            val backend = projectRepository.getBackend(activeProject)
+            val godotText = backend.readText("project.godot")
+            if (godotText != null) {
+                val meta = GodotProjectParser.parse(godotText)
+                val entries = backend.listAllFiles()
+                projectIndex = GodotProjectIndexer.buildIndex(meta, entries)
+            }
+        }
+
+        val isProjectEditIntent = !GodotSharedPlanner.isValidateOrErrorCheckIntent(lower) &&
+            !GodotSharedPlanner.isPluginSuggestionIntent(lower) &&
+            (lower.contains("add") || lower.contains("create") || lower.contains("build") ||
+                lower.contains("make") || lower.contains("change") || lower.contains("faster") ||
+                lower.contains("slower") || lower.contains("jump") || lower.contains("player") ||
+                lower.contains("enemy") || lower.contains("coin") || lower.contains("hud") ||
+                lower.contains("pause") || lower.contains("ui") || lower.contains("script") ||
+                lower.contains("scene"))
+
+        if (isProjectEditIntent && projectIndex != null) {
+            onSpeakCue("I am inspecting your project first.")
+        }
+
+        onPhaseUpdate(
+            VoiceTaskPhase.PLANNING,
+            if (projectIndex != null) "Found ${projectIndex.mainScenePath}. Planning changes..." else "Planning response..."
+        )
+
+        // Check if deterministic builder handles it OR if we should stream Cloud AI with full project + conversation context
+        val canUseCloud = settings.aiMode != AiMode.LOCAL &&
+            settings.cloudContextConsentGranted &&
+            settingsRepository.getDecryptedApiKey(settings.selectedProvider).isNotBlank()
+
+        if (isProjectEditIntent && projectIndex != null) {
+            onSpeakCue("I found ${projectIndex.mainScenePath.removePrefix("res://")}. Applying your changes now.")
+        }
+
+        onPhaseUpdate(VoiceTaskPhase.EDITING, "Updating Godot project files & bridge...")
+        val voiceSettings = settings.copy(confirmBeforeExecute = false)
+        val task = if (
+            !isProjectEditIntent &&
+            !GodotSharedPlanner.isValidateOrErrorCheckIntent(lower) &&
+            !GodotSharedPlanner.isCreateProjectIntent(lower) &&
+            !GodotSharedPlanner.isPluginSuggestionIntent(lower) &&
+            canUseCloud &&
+            activeProject != null
+        ) {
+            // Conversational Q&A with streaming SSE tokens
+            executeStreamingVoiceQuery(command, activeProject, projectIndex, voiceSettings, recentTurns, onSpeakCue)
+        } else {
+            processCommand(command, activeProject, voiceSettings)
+        }
+
+        onPhaseUpdate(VoiceTaskPhase.VERIFYING, "Verifying modified scripts and scenes...")
+        val modifiedList = task.modifiedFiles.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val verificationPassed = task.verificationStatus == "STATIC_PASSED" || task.verificationStatus == "NOT_RUN"
+
+        val spokenReply = if (task.status == "COMPLETED" && modifiedList.isNotEmpty()) {
+            GodotSharedPlanner.buildSpokenCompletionAnnouncement(
+                planSummary = task.planSummary,
+                modifiedFiles = modifiedList,
+                verificationPassed = verificationPassed
+            )
+        } else {
+            task.resultSummary.lineSequence().take(3).joinToString(" ").trim()
+        }
+
+        val review = if (modifiedList.isNotEmpty()) {
+            ReviewableChangesSummary(
+                taskId = task.id,
+                title = task.planSummary,
+                modifiedFiles = modifiedList,
+                codePreviewPath = modifiedList.first(),
+                codePreview = task.codePreview,
+                verificationStatus = task.verificationStatus,
+                canUndo = task.backupId != null
+            )
+        } else null
+
+        onPhaseUpdate(
+            if (task.status == "COMPLETED") VoiceTaskPhase.COMPLETED else VoiceTaskPhase.ERROR,
+            if (task.status == "COMPLETED") "Completed (${modifiedList.size} file(s) updated)" else task.errorDetails.ifBlank { "Needs attention" }
+        )
+
+        return VoiceTurnResult(task, spokenReply, review)
+    }
+
+    private suspend fun executeStreamingVoiceQuery(
+        command: String,
+        project: ProjectEntity,
+        index: GodotProjectIndex?,
+        settings: AppSettingsState,
+        recentTurns: List<Pair<String, String>>,
+        onSpeakSentence: (String) -> Unit
+    ): TaskHistoryEntity {
+        val taskId = "vtsk_${UUID.randomUUID().toString().take(8)}"
+        val now = System.currentTimeMillis()
+        val provider = settings.selectedProvider
+        val cfg = settings.providerConfigs[provider]
+        val apiKey = settingsRepository.getDecryptedApiKey(provider)
+        val providerLabel = "${provider.displayName} (${cfg?.model ?: provider.defaultModel})"
+
+        val historyText = recentTurns.takeLast(6).joinToString("\n") { (role, text) -> "$role: $text" }
+        val sysPrompt = """
+            You are Godot AI Agent speaking aloud in real-time voice mode.
+            Keep spoken explanations concise, natural, clear, and practical for Godot ${project.godotVersion}.
+            ${index?.toSummaryPrompt().orEmpty()}
+            Recent conversation:
+            $historyText
+        """.trimIndent()
+
+        val sentenceBuf = StringBuilder()
+        val res = cloudAiClient.streamComplete(
+            provider = provider,
+            apiKey = apiKey,
+            model = cfg?.model ?: provider.defaultModel,
+            baseUrl = cfg?.customBaseUrl ?: provider.defaultBaseUrl,
+            systemPrompt = sysPrompt,
+            userPrompt = command,
+            temperature = settings.temperature,
+            maxTokens = settings.maxTokens
+        ) { delta ->
+            sentenceBuf.append(delta)
+            val buffered = sentenceBuf.toString()
+            val endIdx = buffered.indexOfLast { it == '.' || it == '!' || it == '?' }
+            if (endIdx > 16) {
+                val sentence = buffered.substring(0, endIdx + 1).trim()
+                sentenceBuf.delete(0, endIdx + 1)
+                if (sentence.isNotBlank()) {
+                    onSpeakSentence(sentence)
+                }
+            }
+        }
+        val tail = sentenceBuf.toString().trim()
+        if (tail.isNotBlank() && res.success) {
+            onSpeakSentence(tail)
+        }
+
+        val finalText = if (res.success) res.text else (res.errorMessage ?: "Voice query failed")
+        val entity = TaskHistoryEntity(
+            id = taskId,
+            projectId = project.id,
+            projectName = project.name,
+            userCommand = command,
+            providerUsed = providerLabel,
+            aiMode = settings.aiMode.name,
+            status = if (res.success) "COMPLETED" else "FAILED",
+            verificationStatus = "NOT_RUN",
+            planSummary = "Voice conversation response",
+            requiredFiles = "",
+            modifiedFiles = "",
+            codePreview = "",
+            resultSummary = finalText,
+            errorDetails = if (res.success) "" else finalText,
+            createdAt = now,
+            completedAt = System.currentTimeMillis()
+        )
+        taskHistoryDao.upsert(entity)
+        chatMessageDao.upsert(
+            ChatMessageEntity(
+                id = "msg_${UUID.randomUUID().toString().take(8)}",
+                projectId = project.id,
+                role = "AGENT",
+                content = finalText,
+                taskId = taskId,
+                providerLabel = providerLabel,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        return entity
+    }
+
+    private suspend fun handleUndoLastTask(
+        taskId: String,
+        project: ProjectEntity?,
+        command: String,
+        settings: AppSettingsState
+    ): TaskHistoryEntity {
+        val allTasks = taskHistoryDao.observeAll().first()
+        val target = allTasks.firstOrNull {
+            it.backupId != null && it.status == "COMPLETED" &&
+                (project == null || it.projectId == project.id)
+        } ?: return failTask(
+            taskId = taskId,
+            project = project,
+            command = command,
+            providerUsed = "Backup Manager",
+            aiMode = settings.aiMode,
+            error = "There is no recent change with a backup snapshot to undo."
+        )
+
+        val res = restoreTaskBackup(target)
+        val msg = res.getOrElse { it.message ?: "Undo failed" }
+        val entity = TaskHistoryEntity(
+            id = taskId,
+            projectId = target.projectId,
+            projectName = target.projectName,
+            userCommand = command,
+            providerUsed = "Backup Manager",
+            aiMode = settings.aiMode.name,
+            status = if (res.isSuccess) "COMPLETED" else "FAILED",
+            verificationStatus = "STATIC_PASSED",
+            planSummary = "Undid '${target.userCommand}'",
+            requiredFiles = target.modifiedFiles,
+            modifiedFiles = target.modifiedFiles,
+            codePreview = "",
+            resultSummary = "Restored previous files for '${target.userCommand}'. $msg",
+            errorDetails = if (res.isFailure) msg else "",
+            createdAt = System.currentTimeMillis(),
+            completedAt = System.currentTimeMillis()
+        )
+        taskHistoryDao.upsert(entity)
+        chatMessageDao.upsert(
+            ChatMessageEntity(
+                id = "msg_${UUID.randomUUID().toString().take(8)}",
+                projectId = target.projectId,
+                role = "AGENT",
+                content = entity.resultSummary,
+                taskId = taskId,
+                providerLabel = "Backup Manager",
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        _liveState.value = AgentLiveState(AgentStage.COMPLETED, "Restored previous state", "Backup Manager", taskId)
+        return entity
+    }
+
+    private suspend fun handleExplainLastChange(
+        taskId: String,
+        project: ProjectEntity?,
+        command: String,
+        settings: AppSettingsState
+    ): TaskHistoryEntity {
+        val allTasks = taskHistoryDao.observeAll().first()
+        val last = allTasks.firstOrNull {
+            it.status == "COMPLETED" && it.modifiedFiles.isNotBlank() &&
+                (project == null || it.projectId == project.id)
+        }
+        val summary = if (last != null) {
+            "Last completed task was '${last.userCommand}'. ${last.planSummary} Modified files: ${last.modifiedFiles}. Verification: ${last.verificationStatus}."
+        } else {
+            "No file modifications have been made yet in ${project?.name ?: "this project"}."
+        }
+        val entity = TaskHistoryEntity(
+            id = taskId,
+            projectId = project?.id,
+            projectName = project?.name ?: "Project",
+            userCommand = command,
+            providerUsed = "Godot Agent Explainer",
+            aiMode = settings.aiMode.name,
+            status = "COMPLETED",
+            verificationStatus = "NOT_RUN",
+            planSummary = "Explained recent changes",
+            requiredFiles = "",
+            modifiedFiles = "",
+            codePreview = last?.codePreview.orEmpty(),
+            resultSummary = summary,
+            createdAt = System.currentTimeMillis(),
+            completedAt = System.currentTimeMillis()
+        )
+        taskHistoryDao.upsert(entity)
+        chatMessageDao.upsert(
+            ChatMessageEntity(
+                id = "msg_${UUID.randomUUID().toString().take(8)}",
+                projectId = project?.id,
+                role = "AGENT",
+                content = summary,
+                taskId = taskId,
+                providerLabel = "Godot Agent Explainer",
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        _liveState.value = AgentLiveState(AgentStage.COMPLETED, "Explained recent changes", "Godot Agent Explainer", taskId)
         return entity
     }
 

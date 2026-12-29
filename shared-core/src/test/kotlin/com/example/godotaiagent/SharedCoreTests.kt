@@ -131,4 +131,47 @@ class SharedCoreTests {
             bridge.stop()
         }
     }
+
+    @Test
+    fun projectIndexerAndVoiceFollowUpHelpersWorkDeterministically() = runBlocking {
+        val tempDir = Files.createTempDirectory("shared_indexer_test").toFile()
+        try {
+            val backend = InternalProjectBackend(tempDir)
+            GodotTemplates.populateTemplateProject(backend, "VoiceGame", GodotTemplateType.PLATFORMER_2D)
+            val meta = com.example.godotaiagent.godotintegration.GodotProjectParser.parse(
+                backend.readText("project.godot")!!
+            )
+            val idx = com.example.godotaiagent.godotintegration.GodotProjectIndexer.buildIndex(
+                meta = meta,
+                entries = backend.listAllFiles()
+            )
+            assertEquals("VoiceGame", idx.projectName)
+            assertTrue(idx.scenes.any { it.relativePath == "scenes/main.tscn" })
+            assertTrue(idx.scripts.any { it.relativePath == "scripts/player.gd" })
+            assertTrue(idx.addons.isNotEmpty())
+
+            val fasterPlan = GodotSharedPlanner.buildCompleteDeterministicPlan(
+                lower = "make it faster",
+                isGodot4 = true,
+                backend = backend,
+                targetScenePath = "scenes/main.tscn",
+                lastCreatedNodeName = "Player"
+            )
+            assertNotNull(fasterPlan)
+            assertTrue(fasterPlan!!.filesToWrite.containsKey("scripts/player.gd"))
+            assertFalse(fasterPlan.filesToWrite["scripts/player.gd"]!!.contains("var speed: float = 280.0"))
+
+            assertTrue(GodotSharedPlanner.isUndoIntent("Undo the last change"))
+            assertTrue(GodotSharedPlanner.isExplainChangesIntent("Explain what you changed"))
+            val spoken = GodotSharedPlanner.buildSpokenCompletionAnnouncement(
+                planSummary = "Created player character",
+                modifiedFiles = listOf("scripts/player.gd", "scenes/main.tscn"),
+                verificationPassed = true
+            )
+            assertTrue(spoken.contains("Runtime testing is still pending"))
+            assertTrue(spoken.contains("review the changes now"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

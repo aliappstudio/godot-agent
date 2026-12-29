@@ -98,6 +98,43 @@ class WindowsAgentTests {
             assertTrue(restoreRes.isSuccess)
             assertFalse(backend.exists("scripts/enemy_patrol.gd"))
             assertFalse(backend.exists("scenes/pause_menu.tscn"))
+
+            // 4. Live Voice conversation turn + tuning + explain + undo
+            val voiceTurn1 = engine.processVoiceConversationTurn(
+                rawTranscript = "Create a player character in my Godot project",
+                recentTurns = emptyList(),
+                onPhaseUpdate = { _, _ -> },
+                onSpeakCue = {}
+            )
+            assertEquals("COMPLETED", voiceTurn1.task.status)
+            assertTrue(voiceTurn1.reviewSummary?.modifiedFiles?.contains("scripts/player.gd") == true)
+
+            val voiceTurn2 = engine.processVoiceConversationTurn(
+                rawTranscript = "Make it faster",
+                recentTurns = emptyList(),
+                onPhaseUpdate = { _, _ -> },
+                onSpeakCue = {}
+            )
+            assertEquals("COMPLETED", voiceTurn2.task.status)
+            assertFalse(backend.readText("scripts/player.gd").orEmpty().contains("var speed: float = 280.0"))
+
+            val explainTurn = engine.processVoiceConversationTurn(
+                rawTranscript = "Explain what you changed",
+                recentTurns = emptyList(),
+                onPhaseUpdate = { _, _ -> },
+                onSpeakCue = {}
+            )
+            assertEquals("COMPLETED", explainTurn.task.status)
+            assertTrue(explainTurn.spokenReply.contains("scripts/player.gd"))
+
+            val undoTurn = engine.processVoiceConversationTurn(
+                rawTranscript = "Undo the last change",
+                recentTurns = emptyList(),
+                onPhaseUpdate = { _, _ -> },
+                onSpeakCue = {}
+            )
+            assertEquals("COMPLETED", undoTurn.task.status)
+            assertTrue(backend.readText("scripts/player.gd").orEmpty().contains("280.0"))
         } finally {
             bridge.stop()
             cfgDir.deleteRecursively()

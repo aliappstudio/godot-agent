@@ -80,11 +80,15 @@ fun configureJpackageTask(name: String, packageType: String, extraArgs: List<Str
             val outDir = layout.buildDirectory.dir("windows-dist").get().asFile.apply { mkdirs() }
             val icoFile = layout.buildDirectory.file("windows-assets/godotaiagent.ico").get().asFile
             val mainJarName = tasks.jar.get().archiveFileName.get()
+            val appVersion = (project.findProperty("windowsAppVersion") as? String)
+                ?.trim()
+                ?.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) }
+                ?: "1.0.0"
             val cmd = mutableListOf(
                 "jpackage",
                 "--type", packageType,
                 "--name", "Godot AI Agent",
-                "--app-version", "1.0.0",
+                "--app-version", appVersion,
                 "--vendor", "Godot AI Agent",
                 "--description", "Voice & AI Autonomous Assistant for Godot 4 on Windows",
                 "--input", inputDir.absolutePath,
