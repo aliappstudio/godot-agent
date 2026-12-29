@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      force_debug_apk:
+        description: "Build debug-signed APK instead of release APK (auto-fallback if secrets are missing)"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -60,7 +65,7 @@ jobs:
       - name: Run Shared Core & Windows Unit Tests + Build App Image
         shell: pwsh
         run: |
-          ./gradlew :shared-core:test :windows-agent:test :windows-agent:packageWindowsAppImage "-PwindowsAppVersion=${{ steps.win_ver.outputs.version }}" --no-daemon
+          .\gradlew.bat :shared-core:test :windows-agent:test :windows-agent:packageWindowsAppImage "-PwindowsAppVersion=${{ steps.win_ver.outputs.version }}" --no-daemon
 
       - name: Verify App Image Executable
         shell: pwsh
@@ -107,8 +112,11 @@ jobs:
           if-no-files-found: error
 
   build_android:
-    name: Build Signed Android Release APK
+    name: Build Android APK (Release or Debug Fallback)
     runs-on: ubuntu-latest
+    outputs:
+      signing_mode: ${{ steps.signing_mode.outputs.mode }}
+      apk_filename: ${{ steps.package_apk.outputs.apk_filename }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -122,27 +130,43 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Validate Android Signing Secrets
+      - name: Ensure debug.keystore exists
+        run: |
+          set -euo pipefail
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              tr -d '\n\r ' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Determine Android Signing Mode
+        id: signing_mode
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          FORCE_DEBUG: ${{ github.event_name == 'workflow_dispatch' && inputs.force_debug_apk || 'false' }}
         run: |
-          missing=0
-          for var_name in KEYSTORE_B64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
-            val="${!var_name}"
-            if [ -z "$val" ]; then
-              echo "::error::Missing required secret for signed Android release build: $var_name"
-              missing=1
-            fi
-          done
-          if [ "$missing" -ne 0 ]; then
-            echo "Please configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repository -> Settings -> Secrets and variables -> Actions."
-            exit 1
+          set -euo pipefail
+          if [ "$FORCE_DEBUG" = "true" ]; then
+            echo "::notice::force_debug_apk=true — building debug-signed APK fallback (Godot-AI-Agent-Android-debug.apk)."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-      - name: Decode & Prepare Ephemeral Android Signing Keystore
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "All Android release signing secrets detected — building signed release APK."
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Android release signing secrets are not all configured — falling back to debug-signed APK (Godot-AI-Agent-Android-debug.apk). Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD for release signing."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode & Prepare Ephemeral Android Release Keystore
+        if: steps.signing_mode.outputs.mode == 'release'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -175,22 +199,39 @@ jobs:
           echo "KEYSTORE_PATH=$FINAL_KS" >> "$GITHUB_ENV"
 
       - name: Test Shared Core & Android + Assemble Signed Release APK
+        if: steps.signing_mode.outputs.mode == 'release'
         env:
           STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           ./gradlew :shared-core:test :app:testDebugUnitTest :app:assembleRelease --no-daemon
 
-      - name: Verify Signed Android APK & Package Asset
+      - name: Test Shared Core & Android + Assemble Debug Fallback APK
+        if: steps.signing_mode.outputs.mode == 'debug'
+        run: |
+          ./gradlew :shared-core:test :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+      - name: Verify Android APK & Package Asset
+        id: package_apk
+        env:
+          SIGNING_MODE: ${{ steps.signing_mode.outputs.mode }}
         run: |
           set -euo pipefail
-          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          mkdir -p release-assets
+          if [ "$SIGNING_MODE" = "release" ]; then
+            APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            APK_FILENAME="Godot-AI-Agent-Android.apk"
+          else
+            APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            APK_FILENAME="Godot-AI-Agent-Android-debug.apk"
+          fi
+
           if [ -z "$APK_SRC" ] || [ ! -s "$APK_SRC" ]; then
-            echo "::error::Signed release APK was not generated in app/build/outputs/apk/release"
+            echo "::error::APK was not generated for signing mode '$SIGNING_MODE'"
             exit 1
           fi
-          mkdir -p release-assets
-          APK_OUT="release-assets/Godot-AI-Agent-Android.apk"
+
+          APK_OUT="release-assets/$APK_FILENAME"
           cp "$APK_SRC" "$APK_OUT"
 
           APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name "apksigner" | sort -V | tail -n 1)
@@ -210,17 +251,18 @@ jobs:
             fi
           fi
           ls -lh "$APK_OUT"
+          echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
 
-      - name: Cleanup Ephemeral Keystore
+      - name: Cleanup Ephemeral Keystores
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/release-keystore-src.jks" "$RUNNER_TEMP/release-keystore.jks"
 
-      - name: Upload Android Release APK artifact
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-release-apk
-          path: release-assets/Godot-AI-Agent-Android.apk
+          path: release-assets/${{ steps.package_apk.outputs.apk_filename }}
           if-no-files-found: error
 
   publish_release:
@@ -236,16 +278,18 @@ jobs:
           name: windows-release-exe
           path: release-assets
 
-      - name: Download Android Release APK
+      - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
           name: android-release-apk
           path: release-assets
 
       - name: Verify Both Release Assets Exist & Are Non-Empty
+        env:
+          APK_FILENAME: ${{ needs.build_android.outputs.apk_filename }}
         run: |
           set -euo pipefail
-          for f in release-assets/Godot-AI-Agent-Windows-Setup.exe release-assets/Godot-AI-Agent-Android.apk; do
+          for f in "release-assets/Godot-AI-Agent-Windows-Setup.exe" "release-assets/$APK_FILENAME"; do
             if [ ! -f "$f" ] || [ ! -s "$f" ]; then
               echo "::error::Required release asset missing or empty: $f"
               exit 1
@@ -255,6 +299,9 @@ jobs:
 
       - name: Resolve Release Tag & Generate Release Notes
         id: rel_meta
+        env:
+          APK_FILENAME: ${{ needs.build_android.outputs.apk_filename }}
+          SIGNING_MODE: ${{ needs.build_android.outputs.signing_mode }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -267,11 +314,17 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+          if [ "$SIGNING_MODE" = "release" ]; then
+            ANDROID_LINE="- **Android (Signed Release APK):** \`$APK_FILENAME\`"
+          else
+            ANDROID_LINE="- **Android (Debug-Signed Fallback APK):** \`$APK_FILENAME\` *(built without release signing secrets — suitable for direct installation & testing; configure \`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, and \`ANDROID_KEY_PASSWORD\` for a release-signed APK)*"
+          fi
+
           {
             echo "## Godot AI Agent $TAG"
             echo ""
             echo "### Included Installers"
-            echo "- **Android (Signed Release APK):** \`Godot-AI-Agent-Android.apk\`"
+            echo "$ANDROID_LINE"
             echo "- **Windows x64 (Setup Installer EXE):** \`Godot-AI-Agent-Windows-Setup.exe\`"
             echo ""
             echo "### Highlights"
@@ -284,13 +337,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.rel_meta.outputs.tag }}
           PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+          APK_FILENAME: ${{ needs.build_android.outputs.apk_filename }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists — updating assets and release notes safely."
             gh release upload "$TAG" \
-              release-assets/Godot-AI-Agent-Windows-Setup.exe \
-              release-assets/Godot-AI-Agent-Android.apk \
+              "release-assets/Godot-AI-Agent-Windows-Setup.exe" \
+              "release-assets/$APK_FILENAME" \
               --clobber
             gh release edit "$TAG" \
               --title "Godot AI Agent $TAG" \
@@ -301,8 +355,8 @@ jobs:
               PRERELEASE_FLAG="--prerelease"
             fi
             gh release create "$TAG" \
-              release-assets/Godot-AI-Agent-Windows-Setup.exe \
-              release-assets/Godot-AI-Agent-Android.apk \
+              "release-assets/Godot-AI-Agent-Windows-Setup.exe" \
+              "release-assets/$APK_FILENAME" \
               --target "${{ github.sha }}" \
               --title "Godot AI Agent $TAG" \
               --notes-file release-notes.md \
@@ -313,12 +367,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.rel_meta.outputs.tag }}
+          APK_FILENAME: ${{ needs.build_android.outputs.apk_filename }}
         run: |
           set -euo pipefail
           ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
           echo "Published assets on $TAG:"
           echo "$ASSETS"
           echo "$ASSETS" | grep -Fx "Godot-AI-Agent-Windows-Setup.exe"
-          echo "$ASSETS" | grep -Fx "Godot-AI-Agent-Android.apk"
+          echo "$ASSETS" | grep -Fx "$APK_FILENAME"
           URL=$(gh release view "$TAG" --json url --jq '.url')
           echo "Release URL: $URL"

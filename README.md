@@ -11,16 +11,27 @@
 ## Build Instructions — Android (APK)
 
 1. Prerequisites: JDK 17+, Android SDK (compileSdk 37, minSdk 29 / Android 10+).
-2. Build Debug APK:
+2. On a fresh clone (if `debug.keystore` is not present yet), decode the bundled `debug.keystore.base64` into `debug.keystore`:
    ```bash
-   ./gradlew :app:assembleDebug
+   # Linux / macOS / Git Bash
+   base64 -d debug.keystore.base64 > debug.keystore
+   ```
+   ```powershell
+   # Windows PowerShell
+   [IO.File]::WriteAllBytes("debug.keystore", [Convert]::FromBase64String((Get-Content debug.keystore.base64 -Raw).Trim()))
+   ```
+   *(GitHub Actions workflows `.github/workflows/build-windows.yml` and `.github/workflows/release.yml` perform this automatically.)*
+3. Build Debug APK:
+   ```bash
+   ./gradlew :app:assembleDebug   # or .\gradlew.bat :app:assembleDebug on Windows
    ```
    Output: `app/build/outputs/apk/debug/app-debug.apk`
-3. Run Android Unit & Robolectric Tests:
+4. Run Android Unit & Robolectric Tests:
    ```bash
    ./gradlew :shared-core:test :app:testDebugUnitTest
    ```
-4. On Android: Grant optional Overlay, Accessibility, and Screen Capture consents inside **Floating & Screen Agent Settings**, and enable **Godot AI Agent Bridge** in Godot Android Editor (`Project -> Project Settings -> Plugins`).
+5. GitHub Releases (`.github/workflows/release.yml`): Builds both `Godot-AI-Agent-Windows-Setup.exe` and the Android APK. If the 4 release signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are set, it publishes a release-signed `Godot-AI-Agent-Android.apk`; otherwise it automatically falls back to a debug-signed `Godot-AI-Agent-Android-debug.apk`.
+6. On Android: Grant optional Overlay, Accessibility, and Screen Capture consents inside **Floating & Screen Agent Settings**, and enable **Godot AI Agent Bridge** in Godot Android Editor (`Project -> Project Settings -> Plugins`).
 
 ---
 
